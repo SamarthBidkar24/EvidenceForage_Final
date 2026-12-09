@@ -4,3 +4,31 @@
 .venv/
 __pycache__/
 node_modules/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Frontend
+node_modules/
+frontend/dist/
+
+# Models and cache
+.cache/
+*.safetensors
+*.pt
+*.pth
+
+# Temporary files
+*.log
+*.tmp
+
+# Backups
+*.bak
