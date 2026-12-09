@@ -1,7 +1,7 @@
 from typing import TypedDict
 
 from langgraph.graph import END, StateGraph
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.llm import generate_json
 
@@ -11,6 +11,15 @@ class ResearchTask(BaseModel):
     research_objective: str = Field(min_length=5)
     search_query: str = Field(min_length=3)
     expected_evidence: str = Field(min_length=5)
+
+    @field_validator("expected_evidence", mode="before")
+    @classmethod
+    def normalize_expected_evidence(cls, value):
+        # Groq may encode enumerated evidence types as a JSON string array.
+        # Normalize that equivalent representation before schema validation.
+        if isinstance(value, list) and all(isinstance(item, str) for item in value):
+            return "; ".join(item.strip() for item in value if item.strip())
+        return value
 
 
 class Plan(BaseModel):
@@ -26,7 +35,7 @@ class PlannerState(TypedDict):
 
 def make_plan(state: PlannerState) -> dict:
     result = generate_json(
-        "You are a research planning agent. Return JSON with a tasks array containing 3 to 5 distinct, actionable research tasks. Each task must have task_id, research_objective, search_query, expected_evidence. Do not answer the research question or invent findings.",
+        "You are a research planning agent. Return JSON with a tasks array containing 3 to 5 distinct, actionable research tasks. Make each task answerable and focused on a different aspect; do not repeat the same objective across tasks or make objectives unnecessarily broad. Use specific technical terms in meaningful search_query values. Make expected_evidence concrete enough to guide local retrieval and return it as one string (not an array). Each task must have task_id, research_objective, search_query, expected_evidence. Do not answer the research question or invent findings.",
         f"Research question: {state['question']}\nObjective: {state['objective']}\nScope: {state['scope']}",
         Plan,
     )

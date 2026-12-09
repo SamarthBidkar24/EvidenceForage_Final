@@ -37,7 +37,7 @@ export const api = {
   additionalSources: (id: string, taskId: string) => request<ResearchSession>(`${research(id)}/sources/additional/${encodeURIComponent(taskId)}`, json('POST', {}), 90_000),
   approveSources: (id: string) => request<ResearchSession>(`${research(id)}/sources/approve`, json('POST', {})),
   runEvidence: (id: string) => request<ResearchSession>(`${research(id)}/evidence/run`, json('POST', {}), 240_000),
-  getEvidence: (id: string) => request<{ status: string; evidence: EvidenceItem[]; comparisons: ComparisonGroup[]; task_coverage: import('./types').Coverage[]; llm_calls: number }>(`${research(id)}/evidence`),
+  getEvidence: (id: string) => request<{ status: string; evidence: EvidenceItem[]; comparisons: ComparisonGroup[]; task_coverage: import('./types').Coverage[]; coverage_basis: 'human_approved_evidence' | 'pre_review_estimate'; llm_calls: number }>(`${research(id)}/evidence`),
   decideEvidence: (id: string, evidenceId: string, decision: string, reason?: string, confirmLowConfidence = false) => request(`${research(id)}/evidence/${encodeURIComponent(evidenceId)}/decision`, json('PUT', { decision, ...(reason ? { reason } : {}), confirm_low_confidence: confirmLowConfidence })),
   decideComparison: (id: string, comparisonId: string, decision: string, reason?: string) => request(`${research(id)}/evidence/comparisons/${encodeURIComponent(comparisonId)}/decision`, json('PUT', { decision, ...(reason ? { reason } : {}) })),
   approveEvidence: (id: string) => request<ResearchSession>(`${research(id)}/evidence/approve`, json('POST', {})),

@@ -32,7 +32,16 @@ def retrieve_tasks(state: RetrieverState) -> dict:
     already = state.get("previously_retrieved", {})
     for task in state["tasks"]:
         task_id = task["task_id"]
-        results[task_id] = repository.search(task["search_query"], limit=5, excluded_chunk_ids=set(already.get(task_id, [])))
+        query = " ".join(filter(None, (
+            task.get("search_query"),
+            task.get("research_objective"),
+            task.get("expected_evidence"),
+        )))
+        results[task_id] = repository.search_hybrid(
+            query,
+            limit=6,
+            excluded_chunk_ids=set(already.get(task_id, [])),
+        )
     return {"results": results}
 
 

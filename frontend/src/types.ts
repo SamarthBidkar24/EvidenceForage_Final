@@ -14,11 +14,12 @@ export interface AuditEvent { id: number; event_type: string; details: Record<st
 
 export interface ChunkAssociation {
   task_id: string;
-  chunks: Array<{ chunk_id: string; content: string; similarity_score: number; search_query: string }>;
+  chunks: Array<{ chunk_id: string; content: string; similarity_score: number | null; bm25_score?: number | null; rrf_score?: number; semantic_rank?: number | null; bm25_rank?: number | null; search_query: string; section_name?: string | null; page_start?: number | null; page_end?: number | null; content_availability?: 'abstract' | 'full_text' }>;
 }
 
 export interface ResearchSource {
   document_id: string; title: string; authors: string[]; source_url: string; publication_date: string | null;
+  pdf_url?: string | null; content_availability?: 'abstract' | 'full_text';
   collection_date: string; publisher: string; document_type: string; original_content: string;
   credibility: { label: string; criteria: Record<string, unknown>; interpretation?: string };
   decision: 'pending' | 'accepted' | 'rejected' | 'low_confidence'; rejection_reason?: string | null;
@@ -42,23 +43,25 @@ export interface EvidenceComparison {
 }
 
 export interface ComparisonGroup { research_task_id: string; evidence_ids: string[]; evidence_count: number; comparisons: EvidenceComparison[]; insufficient_evidence?: boolean }
-export interface Coverage { research_task_id: string; evidence_count: number; verified_evidence_count: number; distinct_verified_sources: number; sufficient_evidence: boolean }
+export interface Coverage { research_task_id: string; evidence_count: number; verified_evidence_count: number; distinct_verified_sources: number; required_distinct_verified_sources?: number; coverage_status?: 'no_supporting_evidence' | 'partial' | 'sufficient'; sufficient_evidence: boolean }
 
 export interface Citation {
   citation_number: number; evidence_id: string; source_id: string; supporting_quotation: string;
   source_title: string; authors: string[]; publication_date: string | null; source_url: string;
+  pdf_url?: string | null; section_name?: string | null; page_start?: number | null; page_end?: number | null; content_availability?: 'abstract' | 'full_text';
 }
 
 export interface ReportStatement {
   statement_id: string; text: string; evidence_ids: string[]; citations: Array<{ citation_number: number; evidence_id: string; source_id: string }>;
+  statement_type?: 'reported_finding' | 'evidence_synthesis';
   human_review_required?: boolean; human_review_decision?: string; human_review_reason?: string;
 }
-export interface TaskReport { research_task_id: string; research_objective: string; findings: ReportStatement[]; coverage_gap: boolean; gap_disclosure: string | null }
+export interface TaskReport { research_task_id: string; research_objective: string; findings: ReportStatement[]; coverage_gap: boolean; coverage_status?: string; gap_disclosure: string | null }
 export interface ComparisonReport extends ReportStatement { comparison_id: string; relationship: string }
 export interface Report {
   title: string; version: number; section_count: number; executive_summary: ReportStatement[]; objective_scope: string;
   methodology: string; key_findings: TaskReport[]; comparison_discussion: ComparisonReport[];
-  conclusions: ReportStatement[]; limitations: ReportStatement[]; unanswered_questions: string[];
+  conclusions: ReportStatement[]; limitations: ReportStatement[]; workflow_disclosures?: string[]; unanswered_questions: string[];
   references: Citation[]; citation_integrity: { valid: boolean; failures: string[]; semantic_support_verified: boolean };
   review_required_sections?: string[]; section_review_decisions?: Record<string, { decision: string; reason?: string }>;
   markdown?: string; approved_at?: string;

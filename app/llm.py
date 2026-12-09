@@ -10,9 +10,9 @@ class LLMError(Exception):
     pass
 
 
-def generate_json(system_prompt: str, user_prompt: str, response_model, max_output_tokens: int = 1600):
+def generate_json(system_prompt: str, user_prompt: str, response_model, max_output_tokens: int = 1600, max_retries: int = 1):
     validate_llm_config()
-    client = OpenAI(api_key=LLM_API_KEY, base_url=LLM_BASE_URL, timeout=45.0, max_retries=1)
+    client = OpenAI(api_key=LLM_API_KEY, base_url=LLM_BASE_URL, timeout=45.0, max_retries=max_retries)
     try:
         response = client.chat.completions.create(
             model=LLM_MODEL,

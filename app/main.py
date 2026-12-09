@@ -13,8 +13,8 @@ from app.evidence import run_evidence_agent
 from app.llm import LLMError
 from app.planner import Plan, create_plan
 from app.retriever import metadata_credibility, retrieve
-from app.reporting import ReportValidationError, apply_edit, build_citable_draft, render_markdown, report_evidence, validate_persisted_report
-from app.synthesis import generate_report, ReportInstructions
+from app.reporting import ReportValidationError, apply_edit, build_citable_draft, build_fallback_content, render_markdown, report_evidence, validate_persisted_report
+from app.synthesis import generate_report, has_sufficient_report_content, ReportInstructions
 
 
 @asynccontextmanager
@@ -58,6 +58,7 @@ class EditableStatement(BaseModel):
     statement_id: str | None = None
     text: str = Field(min_length=5, max_length=3000)
     evidence_ids: list[str] = Field(min_length=1, max_length=12)
+    statement_type: Literal["reported_finding", "evidence_synthesis"] = "reported_finding"
 
 
 class EditableTaskFindings(BaseModel):
@@ -255,12 +256,19 @@ def add_retrieval_results(state: dict, result_by_task: dict[str, list[dict]]) ->
                     "publisher": document["publisher"],
                     "document_type": document["document_type"],
                     "original_content": document["content"],
+                    "pdf_url": document.get("pdf_url"),
+                    "content_availability": document.get("content_availability", "abstract"),
                     "credibility": metadata_credibility(document),
                     "decision": "pending",
                     "rejection_reason": None,
                     "task_associations": [],
                 }
                 sources[document["document_id"]] = source
+            else:
+                if document.get("pdf_url"):
+                    source["pdf_url"] = document["pdf_url"]
+                if document.get("content_availability") == "full_text":
+                    source["content_availability"] = "full_text"
             association = next((a for a in source["task_associations"] if a["task_id"] == task_id), None)
             if association is None:
                 association = {"task_id": task_id, "chunks": []}
@@ -269,7 +277,15 @@ def add_retrieval_results(state: dict, result_by_task: dict[str, list[dict]]) ->
                 association["chunks"].append({
                     "chunk_id": result["chunk_id"],
                     "content": result["content"],
+                    "section_name": result.get("section_name"),
+                    "page_start": result.get("page_start"),
+                    "page_end": result.get("page_end"),
+                    "content_availability": result.get("content_availability", "abstract"),
                     "similarity_score": result["similarity_score"],
+                    "bm25_score": result.get("bm25_score"),
+                    "rrf_score": result.get("rrf_score"),
+                    "semantic_rank": result.get("semantic_rank"),
+                    "bm25_rank": result.get("bm25_rank"),
                     "search_query": next((t["search_query"] for t in state["approved_tasks"] if t["task_id"] == task_id), ""),
                 })
                 added += 1
@@ -367,11 +383,13 @@ def retrieve_additional_sources(research_id: UUID, task_id: str):
                 raise HTTPException(404, "Research task not found in the approved plan")
             previously = {task_id: [chunk["chunk_id"] for source in state["sources"] for assoc in source["task_associations"] if assoc["task_id"] == task_id for chunk in assoc["chunks"]]}
         results = retrieve([task], previously)
-        added = add_retrieval_results(state, results)
         with connection() as conn:
             session = get_session(conn, research_id)
             if session["status"] != "source_review":
                 raise HTTPException(409, "Research status changed while retrieving additional sources")
+            # Merge into the latest workflow so decisions made while retrieval was running survive.
+            state = get_sources_state(session)
+            added = add_retrieval_results(state, results)
             row = persist_workflow(conn, research_id, session, state, "additional_sources_retrieved", {"task_id": task_id, "new_chunks": added})
         row["status"] = "source_review"
         return json_safe(row)
@@ -477,7 +495,7 @@ def get_evidence(research_id: UUID):
             session = get_session(conn, research_id)
             pipeline = evidence_review_state(session)
             source_state = (session["workflow_data"] or {}).get("source_review", {})
-        sources = {source["document_id"]: {k: source.get(k) for k in ("title", "authors", "source_url", "publication_date", "publisher", "document_type", "original_content", "decision", "credibility")} for source in source_state.get("sources", [])}
+        sources = {source["document_id"]: {k: source.get(k) for k in ("title", "authors", "source_url", "pdf_url", "content_availability", "publication_date", "publisher", "document_type", "original_content", "decision", "credibility")} for source in source_state.get("sources", [])}
         for item in pipeline.get("extraction", {}).get("items", []):
             item["source_details"] = [sources.get(ref["source_id"]) for ref in item.get("support_references", [])]
         return {
@@ -486,7 +504,8 @@ def get_evidence(research_id: UUID):
             "current_stage": pipeline.get("current_stage"),
             "evidence": pipeline.get("extraction", {}).get("items", []),
             "comparisons": pipeline.get("comparison", {}).get("groups", []),
-            "task_coverage": pipeline.get("critic", {}).get("task_coverage", []),
+            "task_coverage": _approved_task_coverage(session.get("approved_plan") or {}, pipeline, source_state.get("sources", [])) if pipeline.get("review_approved") else pipeline.get("critic", {}).get("task_coverage", []),
+            "coverage_basis": "human_approved_evidence" if pipeline.get("review_approved") else "pre_review_estimate",
             "llm_calls": pipeline.get("llm_calls", 0),
             "last_error": pipeline.get("last_error"),
         }
@@ -575,7 +594,8 @@ def approve_evidence_review(research_id: UUID):
                     raise HTTPException(409, f"Evidence {item['evidence_id']} requires low-confidence confirmation")
             pipeline["review_approved"] = True
             pipeline["accepted_evidence_ids"] = [item["evidence_id"] for item in accepted]
-            pipeline["approved_task_coverage"] = _approved_task_coverage(session["approved_plan"], pipeline)
+            source_state = workflow_data.get("source_review") or {}
+            pipeline["approved_task_coverage"] = _approved_task_coverage(session["approved_plan"], pipeline, source_state.get("sources", []))
             pipeline["coverage_gaps"] = [coverage for coverage in pipeline["approved_task_coverage"] if not coverage["sufficient_evidence"]]
             workflow_data["evidence_pipeline"] = pipeline
             conn.execute("UPDATE research_sessions SET workflow_data = %s, status = 'ready_for_report_instructions', updated_at = now() WHERE id = %s", (Jsonb(workflow_data), research_id))
@@ -588,28 +608,86 @@ def approve_evidence_review(research_id: UUID):
         raise HTTPException(500, f"Could not approve evidence review: {exc.__class__.__name__}") from exc
 
 
+@app.post("/api/research/{research_id}/evidence/reopen")
+def reopen_evidence_review(research_id: UUID):
+    """Reopen human evidence review before final approval and invalidate any dependent draft."""
+    try:
+        with connection() as conn:
+            session = get_session(conn, research_id)
+            if session["status"] not in {"ready_for_report_instructions", "waiting_for_draft_review"}:
+                raise HTTPException(409, "Evidence review can only be reopened before final report approval")
+            workflow_data = dict(session["workflow_data"] or {})
+            pipeline = dict(workflow_data.get("evidence_pipeline") or {})
+            if not pipeline.get("review_approved"):
+                raise HTTPException(409, "Evidence review is not currently approved")
+            report_state = dict(workflow_data.get("reporting") or {})
+            if report_state.get("final_report") or session["status"] == "report_approved":
+                raise HTTPException(409, "Evidence review cannot be reopened after final report approval")
+            current_draft = report_state.pop("latest_draft", None)
+            if current_draft:
+                report_state.setdefault("draft_history", []).append(deepcopy(current_draft))
+            report_state.pop("original_draft", None)
+            report_state.pop("latest_reviewed_draft", None)
+            report_state.pop("final_report", None)
+            pipeline["review_approved"] = False
+            pipeline.pop("accepted_evidence_ids", None)
+            pipeline.pop("approved_task_coverage", None)
+            pipeline.pop("coverage_gaps", None)
+            pipeline["current_stage"] = "waiting_for_evidence_review"
+            workflow_data["evidence_pipeline"] = pipeline
+            workflow_data["reporting"] = report_state
+            conn.execute(
+                "UPDATE research_sessions SET workflow_data=%s, status='waiting_for_evidence_review', updated_at=now() WHERE id=%s",
+                (Jsonb(workflow_data), research_id),
+            )
+            audit(conn, research_id, "evidence_review_reopened", {"invalidated_draft": bool(current_draft)})
+            row = get_session(conn, research_id)
+        return json_safe(row)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(500, f"Could not reopen evidence review: {exc.__class__.__name__}") from exc
+
+
 def _reporting_state(session: dict) -> dict:
     return dict((session["workflow_data"] or {}).get("reporting") or {})
 
 
-def _approved_task_coverage(plan: dict, pipeline: dict) -> list[dict]:
+def _approved_task_coverage(plan: dict, pipeline: dict, sources_state: list[dict] | None = None) -> list[dict]:
     eligible = report_evidence(pipeline)
+    source_records = sources_state or []
     coverage = []
     for task in plan.get("tasks", []):
-        items = [item for item in eligible.values() if item.get("research_task_id") == task["task_id"]]
+        task_id = task["task_id"]
+        eligible_links = {
+            (source["document_id"], chunk["chunk_id"])
+            for source in source_records
+            if source.get("decision") in {"accepted", "low_confidence"}
+            for association in source.get("task_associations", [])
+            if association.get("task_id") == task_id
+            for chunk in association.get("chunks", [])
+        }
+        items = [
+            item for item in eligible.values()
+            if item.get("research_task_id") == task_id
+            and any((ref.get("source_id"), ref.get("chunk_id")) in eligible_links for ref in item.get("support_references", []))
+        ]
         verified = [item for item in items if item.get("validation_status") == "verified"]
-        sources = {
+        distinct_sources = {
             ref.get("source_id")
             for item in verified
             for ref in item.get("support_references", [])
-            if ref.get("source_id")
+            if ref.get("source_id") and (ref.get("source_id"), ref.get("chunk_id")) in eligible_links
         }
+        sufficient = len(distinct_sources) >= 2
         coverage.append({
-            "research_task_id": task["task_id"],
+            "research_task_id": task_id,
             "evidence_count": len(items),
             "verified_evidence_count": len(verified),
-            "distinct_verified_sources": len(sources),
-            "sufficient_evidence": len(sources) >= 2,
+            "distinct_verified_sources": len(distinct_sources),
+            "required_distinct_verified_sources": 2,
+            "coverage_status": "sufficient" if sufficient else "partial" if items else "no_supporting_evidence",
+            "sufficient_evidence": sufficient,
         })
     return coverage
 
@@ -622,9 +700,22 @@ def _report_inputs(session: dict, pipeline: dict, instructions: dict) -> dict:
         refs = []
         for ref in item.get("support_references", []):
             source = source_map.get(ref["source_id"], {})
-            refs.append({**ref, "source_metadata": {k: source.get(k) for k in ("title", "authors", "publication_date", "source_url", "publisher", "document_type")}})
+            source_chunk = next((chunk for association in source.get("task_associations", []) if association.get("task_id") == item["research_task_id"] for chunk in association.get("chunks", []) if chunk.get("chunk_id") == ref.get("chunk_id")), {})
+            refs.append({
+                **ref,
+                **{k: source_chunk.get(k) for k in ("section_name", "page_start", "page_end", "content_availability")},
+                "source_metadata": {k: source.get(k) for k in ("title", "authors", "publication_date", "source_url", "pdf_url", "publisher", "document_type", "content_availability")},
+            })
         evidence.append({k: item.get(k) for k in ("evidence_id", "research_task_id", "claim", "relevant_context", "confidence_level", "confidence_explanation", "validation_status", "validation_explanation", "source_confidence")} | {"support_references": refs})
     eligible_ids = set(eligible)
+    source_modes = {}
+    for item in evidence:
+        for ref in item["support_references"]:
+            source_id = ref["source_id"]
+            if ref.get("content_availability") == "full_text":
+                source_modes[source_id] = "full_text"
+            else:
+                source_modes.setdefault(source_id, "abstract")
     comparisons = [
         comparison
         for group in pipeline.get("comparison", {}).get("groups", [])
@@ -634,7 +725,8 @@ def _report_inputs(session: dict, pipeline: dict, instructions: dict) -> dict:
     return {
         "research_question": session["research_question"], "objective": session["objective"], "scope": session["scope"],
         "plan": session["approved_plan"], "evidence": evidence, "comparisons": comparisons,
-        "coverage_gaps": [item for item in _approved_task_coverage(session["approved_plan"], pipeline) if not item["sufficient_evidence"]],
+        "coverage_gaps": [item for item in _approved_task_coverage(session["approved_plan"], pipeline, (session["workflow_data"].get("source_review") or {}).get("sources", [])) if not item["sufficient_evidence"]],
+        "corpus_summary": {"evidence_source_count": len(source_modes), "full_text_pdf_sources": sum(value == "full_text" for value in source_modes.values()), "abstract_only_sources": sum(value == "abstract" for value in source_modes.values())},
         "instructions": instructions,
     }
 
@@ -679,7 +771,8 @@ def _generate_report_draft(research_id: UUID, regenerate: bool):
                 elif session["status"] != "ready_for_report_instructions" or current:
                     raise HTTPException(409, "Initial synthesis requires ready_for_report_instructions and no existing draft")
                 pipeline = (session["workflow_data"] or {}).get("evidence_pipeline", {})
-                pipeline["approved_task_coverage"] = _approved_task_coverage(session["approved_plan"], pipeline)
+                source_state = (session["workflow_data"].get("source_review") or {}).get("sources", [])
+                pipeline["approved_task_coverage"] = _approved_task_coverage(session["approved_plan"], pipeline, source_state)
                 pipeline["coverage_gaps"] = [item for item in pipeline["approved_task_coverage"] if not item["sufficient_evidence"]]
                 if not pipeline.get("review_approved"):
                     raise HTTPException(409, "Human evidence approval is required before synthesis")
@@ -687,10 +780,28 @@ def _generate_report_draft(research_id: UUID, regenerate: bool):
                 if not instructions.get("title"):
                     instructions["title"] = session["title"]
                 report_state["instructions"] = instructions
-                report_state["llm_calls"] = report_state.get("llm_calls", 0) + 1
+                previous_synthesis_error = (report_state.get("last_error") or {}).get("stage") == "synthesis_or_citation_validation"
                 try:
-                    content = generate_report(_report_inputs(session, pipeline, instructions))
-                    draft = build_citable_draft(content, session, instructions, pipeline)
+                    report_inputs = _report_inputs(session, pipeline, instructions)
+                    if previous_synthesis_error:
+                        content = build_fallback_content(session, pipeline)
+                    else:
+                        report_state["llm_calls"] = report_state.get("llm_calls", 0) + 1
+                        try:
+                            content = generate_report(report_inputs)
+                            if has_sufficient_report_content(content, session["approved_plan"], report_inputs["evidence"]):
+                                content["_generation_method"] = "ai_synthesis"
+                            else:
+                                content = build_fallback_content(session, pipeline)
+                        except Exception:
+                            content = build_fallback_content(session, pipeline)
+                    try:
+                        draft = build_citable_draft(content, session, instructions, pipeline)
+                    except ReportValidationError:
+                        if content.get("_generation_method") == "deterministic_fallback":
+                            raise
+                        content = build_fallback_content(session, pipeline)
+                        draft = build_citable_draft(content, session, instructions, pipeline)
                 except Exception as exc:
                     report_state["last_error"] = {"stage": "synthesis_or_citation_validation", "error_type": exc.__class__.__name__, "message": str(exc)[:800]}
                     workflow_data = dict(session["workflow_data"] or {})

@@ -1,6 +1,7 @@
 import json
 import re
 from collections import defaultdict
+from difflib import SequenceMatcher
 from typing import Literal, TypedDict
 from uuid import uuid4
 
@@ -9,12 +10,12 @@ from pydantic import BaseModel, Field, field_validator
 
 from app.llm import LLMError, generate_json
 
-MAX_CHUNKS = 50
+MAX_CHUNKS = 75
 EXTRACTION_BATCH_SIZE = 5
-CRITIC_BATCH_SIZE = 8
+CRITIC_BATCH_SIZE = 4
 MAX_CLAIMS_PER_EXTRACTION_BATCH = 15
 MAX_OUTPUT_TOKENS = 3000
-MAX_LLM_CALLS = 34
+MAX_LLM_CALLS = 50
 
 
 class ExtractedClaim(BaseModel):
@@ -94,15 +95,30 @@ def _eligible_chunks(sources: list[dict]) -> list[dict]:
                     "chunk_id": chunk["chunk_id"],
                     "content": chunk["content"],
                     "title": source.get("title", ""),
+                    "authors": source.get("authors", []),
                     "source_decision": source["decision"],
                     "source_url": source.get("source_url", ""),
+                    "pdf_url": source.get("pdf_url"),
+                    "publication_date": source.get("publication_date"),
                     "publisher": source.get("publisher", ""),
+                    "section_name": chunk.get("section_name"),
+                    "page_start": chunk.get("page_start"),
+                    "page_end": chunk.get("page_end"),
+                    "content_availability": chunk.get("content_availability", "abstract"),
                 }
     return list(chunks.values())
 
 
 def _norm(text: str) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", text.casefold()))
+
+
+def _chunks_substantially_overlap(left: str, right: str) -> bool:
+    def shingles(text: str) -> set[tuple[str, ...]]:
+        words = _norm(text).split()
+        return {tuple(words[index:index + 8]) for index in range(max(0, len(words) - 7))}
+    a, b = shingles(left), shingles(right)
+    return bool(a and b) and len(a & b) / min(len(a), len(b)) >= 0.14
 
 
 def _reserve_llm_call(pipeline: dict) -> None:
@@ -120,8 +136,37 @@ def _merge_claim(items: list[dict], claim: ExtractedClaim, item_by_key: dict, av
         "supporting_quotation": claim.supporting_quotation,
         "relevant_context": claim.relevant_context,
         "source_decision": chunk["source_decision"],
+        "section_name": chunk.get("section_name"),
+        "page_start": chunk.get("page_start"),
+        "page_end": chunk.get("page_end"),
+        "content_availability": chunk.get("content_availability", "abstract"),
+        "source_title": chunk.get("title", ""),
+        "authors": chunk.get("authors", []),
+        "publication_date": chunk.get("publication_date"),
+        "source_url": chunk.get("source_url", ""),
+        "pdf_url": chunk.get("pdf_url"),
     }
     existing = item_by_key.get(key)
+    if existing is None:
+        for candidate in items:
+            if candidate.get("research_task_id") != claim.research_task_id:
+                continue
+            similarity = SequenceMatcher(None, _norm(candidate.get("claim", "")), _norm(claim.claim)).ratio()
+            if similarity < 0.82:
+                continue
+            overlaps = any(
+                ref.get("source_id") == claim.source_id
+                and _chunks_substantially_overlap(
+                    available[(claim.research_task_id, ref["source_id"], ref["chunk_id"])]["content"],
+                    chunk["content"],
+                )
+                for ref in candidate.get("support_references", [])
+                if (claim.research_task_id, ref.get("source_id"), ref.get("chunk_id")) in available
+            )
+            if overlaps:
+                existing = candidate
+                item_by_key[key] = candidate
+                break
     if existing:
         if not any(ref["source_id"] == reference["source_id"] and ref["chunk_id"] == reference["chunk_id"] and ref["supporting_quotation"] == reference["supporting_quotation"] for ref in existing["support_references"]):
             existing["support_references"].append(reference)
@@ -136,6 +181,9 @@ def _merge_claim(items: list[dict], claim: ExtractedClaim, item_by_key: dict, av
         "claim": claim.claim,
         "supporting_quotation": claim.supporting_quotation,
         "relevant_context": claim.relevant_context,
+        "section_name": chunk.get("section_name"),
+        "page_start": chunk.get("page_start"),
+        "page_end": chunk.get("page_end"),
         "confidence_level": claim.confidence_level,
         "confidence_explanation": claim.confidence_explanation,
         "support_references": [reference],
@@ -152,7 +200,11 @@ def run_pipeline(sources: list[dict], tasks: list[dict], pipeline: dict, checkpo
     """Run bounded stages, checkpointing every successful LLM batch for safe retries."""
     chunks = _eligible_chunks(sources)
     if len(chunks) > MAX_CHUNKS:
-        raise ValueError(f"Approved source set has {len(chunks)} task/chunk links; limit is {MAX_CHUNKS}. Reduce source decisions before retrying.")
+        by_task = defaultdict(int)
+        for chunk in chunks:
+            by_task[chunk["research_task_id"]] += 1
+        detail = ", ".join(f"{task_id}: {count}" for task_id, count in by_task.items())
+        raise ValueError(f"Approved source set has {len(chunks)} task/chunk links (limit {MAX_CHUNKS}; {detail}). No chunks were omitted or processed. Narrow the reviewed sources and retry.")
     task_by_id = {task["task_id"]: task for task in tasks}
     pipeline["current_stage"] = "evidence_extraction"
     available = {(c["research_task_id"], c["source_id"], c["chunk_id"]): c for c in chunks}
@@ -167,14 +219,17 @@ def run_pipeline(sources: list[dict], tasks: list[dict], pipeline: dict, checkpo
         batch_id = f"extract-{index + 1}"
         if batch_id in completed:
             continue
-        context = [{k: chunk[k] for k in ("research_task_id", "source_id", "chunk_id", "content", "title", "source_decision")} | {"research_objective": task_by_id[chunk["research_task_id"]]["research_objective"]} for chunk in batch]
+        context = [{k: chunk[k] for k in ("research_task_id", "source_id", "chunk_id", "content", "title", "authors", "source_url", "pdf_url", "publication_date", "source_decision", "section_name", "page_start", "page_end", "content_availability")} | {"research_objective": task_by_id[chunk["research_task_id"]]["research_objective"], "expected_evidence": task_by_id[chunk["research_task_id"]].get("expected_evidence", "")} for chunk in batch]
         prompt = (
-            "Extract only factual claims relevant to the supplied research task and directly supported by its exact source chunk. Preserve the study's domain, population, "
+            "Extract only distinct, useful factual findings that answer the supplied research task and are directly supported by the exact source chunk. Process each task's "
+            "chunks according to its own objective and expected evidence; omit irrelevant passages. Preserve the study's domain, population, "
             "dataset, sample, evaluation setup, and experimental conditions in the claim and relevant_context whenever the source states them. Never generalize one study's result "
             "to RAG or another method in general. The claim must be no broader than the exact supporting quotation; reject any wording that adds scope, causality, certainty, or a "
             "performance conclusion not stated in that quotation. "
             "For each claim, select and copy the exact supporting_quotation FIRST, then formulate a narrow claim entailed by that quote. "
-            "Preserve numbers, dataset names, evaluation conditions, limitations, and assumptions. If no relevant supported claim exists, omit it. "
+            "Preserve numbers, dataset names, evaluation conditions, limitations, and assumptions. Distinguish this paper's own findings from statements it attributes to earlier work; "
+            "do not present cited prior findings as results of the current paper. Multiple findings from one passage are allowed only when they are genuinely distinct. "
+            "Do not repeat a finding from overlapping passages. If no relevant supported claim exists, omit it. "
             "Do not infer, combine unrelated chunks, or invent text. Return JSON {claims:[{research_task_id,source_id,chunk_id,supporting_quotation,claim,relevant_context,confidence_level,confidence_explanation}]} ."
         )
         _reserve_llm_call(pipeline)
@@ -215,14 +270,15 @@ def run_pipeline(sources: list[dict], tasks: list[dict], pipeline: dict, checkpo
         group = {"research_task_id": task_id, "evidence_ids": [item["evidence_id"] for item in group_items], "comparisons": [], "evidence_count": len(group_items)}
         if len(group_items) >= 2:
             prompt = (
-                "Compare the supplied evidence for one research task. Return only meaningful pairs or small groups. Classify each as "
+                "Compare the supplied evidence for one research task and the same technical question. Compare only findings addressing the same issue; do not group unrelated "
+                "subtopics merely because they share a plan task. Return only meaningful pairs or small groups. Classify each as "
                 "supporting_agreement, direct_contradiction, different_context_or_assumptions, or insufficient_evidence. "
                 "Different outcomes under different datasets, methods, or assumptions are not automatically contradictions; use different_context_or_assumptions when appropriate. "
                 "Preserve both sides of credible disagreement. Use only supplied evidence IDs and explain methodology/dataset/assumption differences. Never invent a conflict. "
                 "Return JSON {comparisons:[{evidence_ids: string[], classification: string, explanation: string, methodology_differences: string}]}. "
                 "methodology_differences must be one string (not a list); use an empty string when there are no material differences."
             )
-            input_items = [{k: item[k] for k in ("evidence_id", "claim", "support_references")} for item in group_items]
+            input_items = [{k: item[k] for k in ("evidence_id", "claim", "relevant_context", "support_references")} for item in group_items]
             _reserve_llm_call(pipeline)
             try:
                 response = generate_json(prompt, json.dumps({"task": task, "evidence": input_items}, ensure_ascii=False), ComparisonResponse, MAX_OUTPUT_TOKENS)
@@ -266,14 +322,24 @@ def run_pipeline(sources: list[dict], tasks: list[dict], pipeline: dict, checkpo
         assessed = {}
         if llm_items:
             prompt = (
-                "Critically validate each claim only against the exact supplied quotation(s) and its research task. Decide whether the quote supports the claim, "
-                "whether the claim is relevant, whether it exaggerates the finding, whether qualifications are missing, and whether evidence is sufficient. "
+                "Critically validate each complete claim against its exact quotation and the surrounding original source chunk, plus the assigned research task. Decide whether "
+                "the quotation supports every part of the claim, the evidence addresses that task, the claim exaggerates a result, important study conditions are omitted, and "
+                "attribution to the current study versus cited earlier work is accurate. "
                 "Preserve each original study's domain, population, dataset, evaluation setup, and experimental conditions. Explicitly reject claims generalized from an individual "
                 "study to a method or field overall, and reject claims that add scope, causality, certainty, or performance conclusions beyond their quotations. "
-                "Return verified only when the quote directly supports a relevant, appropriately qualified claim; use needs_human_review for ambiguity or thin support; "
+                "For evidence taken from tables, verify the row and column association, identify which method corresponds to each value or outcome, and preserve the direction of numerical comparisons. "
+                "When extracted PDF text lacks enough table headers, cells, or layout context to establish those associations reliably, classify the claim as needs_human_review rather than verified. "
+                "A narrow claim about one study remains eligible when its scope and limitations are stated; do not reject it merely because it does not generalize. "
+                "Return verified only when the quote directly supports a relevant, appropriately qualified claim; use needs_human_review for ambiguity or limited but legitimate scope; "
                 "use unsupported when the quote does not support the claim. Do not rewrite claims. Return JSON {results:[{evidence_id,validation_status,validation_explanation}]} ."
             )
-            critic_input = [{"evidence_id": item["evidence_id"], "research_task": task_by_id[item["research_task_id"]], "claim": item["claim"], "support_references": item["support_references"]} for item in llm_items]
+            critic_input = [{
+                "evidence_id": item["evidence_id"], "research_task": task_by_id[item["research_task_id"]], "claim": item["claim"],
+                "support_references": [
+                    {**ref, "source_chunk": available.get((item["research_task_id"], ref.get("source_id"), ref.get("chunk_id")), {})}
+                    for ref in item.get("support_references", [])
+                ],
+            } for item in llm_items]
             _reserve_llm_call(pipeline)
             try:
                 response = generate_json(prompt, json.dumps(critic_input, ensure_ascii=False), CriticResponse, MAX_OUTPUT_TOKENS)
@@ -301,7 +367,7 @@ def run_pipeline(sources: list[dict], tasks: list[dict], pipeline: dict, checkpo
         task_items = [item for item in items if item["research_task_id"] == task["task_id"]]
         verified_sources = {ref["source_id"] for item in task_items if item["validation_status"] == "verified" for ref in item["support_references"]}
         sufficient = len(verified_sources) >= 2
-        coverage.append({"research_task_id": task["task_id"], "evidence_count": len(task_items), "verified_evidence_count": sum(item["validation_status"] == "verified" for item in task_items), "distinct_verified_sources": len(verified_sources), "sufficient_evidence": sufficient})
+        coverage.append({"research_task_id": task["task_id"], "evidence_count": len(task_items), "verified_evidence_count": sum(item["validation_status"] == "verified" for item in task_items), "distinct_verified_sources": len(verified_sources), "required_distinct_verified_sources": 2, "coverage_status": "sufficient" if sufficient else "partial" if task_items else "no_supporting_evidence", "sufficient_evidence": sufficient})
     critic["task_coverage"] = coverage
     critic["complete"] = True
     return pipeline
@@ -319,6 +385,8 @@ def deterministic_validation(item: dict, sources: list[dict], task_by_id: dict, 
     refs = item.get("support_references", [])
     if not refs:
         return "No supporting source references were retained."
+    if not any(ref.get("source_id") == item["source_id"] and ref.get("chunk_id") == item["chunk_id"] and ref.get("supporting_quotation") == item["supporting_quotation"] for ref in refs):
+        return "Primary source, chunk, and quotation do not match a retained supporting reference."
     for ref in refs:
         chunk = available.get((item["research_task_id"], ref.get("source_id"), ref.get("chunk_id")))
         if not chunk:
